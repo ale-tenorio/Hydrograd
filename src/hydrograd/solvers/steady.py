@@ -18,6 +18,20 @@ convergence). A step that makes the residual non-finite or raises it by more tha
 factor ``max_growth`` is rejected and f_k is cut by ``shrink``; f_k doubles back towards
 1 after accepted steps.
 
+Thin cells: per-cell pseudo-time step (``thin_depth > 0``)
+---------------------------------------------------------
+On a wetting-and-drying mesh, cells with a film of water (depth well below a centimetre)
+have a strongly nonlinear momentum residual: a Newton step that changes their depth from
+0.1 mm to 1 mm can raise max|R| by orders of magnitude. With one global dtau, these few
+cells cause rejected steps whenever dtau grows past ~10-100 s, the safeguard factor f_k
+ratchets down (x0.1 per rejection, x2 per accepted step), and the whole reach is advanced
+with dtau of a few seconds: hundreds of steps for a warm start (North Santiam wet/dry
+reach, 24,542 cells of which ~8,900 are thinner than 1 cm). With ``thin_depth > 0`` the
+shift is per cell, (diag(1/dtau_i) - J) dU = R, with dtau_i = min(dtau, ``thin_dtau``) on
+cells with h < ``thin_depth`` and dtau elsewhere: the deep cells go to pure Newton while
+the film cells relax with a bounded step. The root R = 0, and hence the IFT gradient, does
+not depend on the shift; only the path of the forward solve does.
+
 The Newton loop runs in JAX (``lax.while_loop``); only the sparse LU solve is done on the
 host (SciPy, through ``jax.pure_callback``), so the whole solve can sit inside a jitted
 loss.
@@ -85,6 +99,12 @@ from hydrograd.solvers.jacobian import jacobian_pattern, linearize
 
 logger = logging.getLogger(__name__)
 
+# Depth (m) above the scheme's floor below which a cell counts as dry for the gradient. A cell
+# clamped to the floor by the Newton update comes out with h = xi + h_still of about 1e-14 m
+# (round-off), not exactly the floor; its Jacobian columns are then nearly zero and the
+# adjoint nearly singular (gradients of 1e27 and more on the North Santiam reach).
+DRY_DEPTH_TOL = 1.0e-6
+
 __all__ = ["NewtonSettings", "newton_solve", "steady_state"]
 
 # Differentiable parameters, e.g. {"n_zone": ..., "zb": ..., "Q": ..., "nn": ...}.
@@ -104,6 +124,9 @@ class NewtonSettings:
         max_growth: a step is rejected if it raises max|R| by more than this factor
             (or makes it non-finite); the pseudo-time step is then multiplied by ``shrink``.
         shrink: factor (< 1) applied to the pseudo-time step after a rejected step.
+        thin_depth: depth (m) below which a cell's pseudo-time step is capped at
+            ``thin_dtau`` (see "Thin cells" in the module doc); 0 = one global step.
+        thin_dtau: cap (s) on the pseudo-time step of the cells thinner than ``thin_depth``.
     """
 
     dtau0: float = 1.0
@@ -113,6 +136,8 @@ class NewtonSettings:
     max_iter: int = 300
     max_growth: float = 10.0
     shrink: float = 0.1
+    thin_depth: float = 0.0
+    thin_dtau: float = 10.0
 
 
 # ----------------------------------------------------------------------
@@ -253,7 +278,8 @@ def _host_solve(m: SWEModel, comp: np.ndarray, A: np.ndarray, C: np.ndarray, rhs
         C: (dK/dU)^T, shape [3n, 2 n_in].
         rhs_vec: right-hand side b, shape [3, n] (or any shape with 3n rows when flattened
             row-major, e.g. [3n, k]).
-        shift: diagonal shift 1/dtau (1/s); ignored when ``transpose`` is True.
+        shift: diagonal shift 1/dtau (1/s), a scalar or one value per unknown (shape
+            [3, n], e.g. a per-cell pseudo-time step); ignored when ``transpose`` is True.
         transpose: solve J^T x = b (adjoint) instead of (shift I - J) x = b.
         frozen: optional mask of held-fixed unknowns (dry cells), any shape with 3n
             entries when flattened row-major; nonzero = frozen. Their rows and columns of
@@ -272,8 +298,11 @@ def _host_solve(m: SWEModel, comp: np.ndarray, A: np.ndarray, C: np.ndarray, rhs
 
     if transpose:   # (J_l^T + C A^T) x = b
         M, Uw, Vw = Jl.T, C, A
-    else:           # (shift I - J_l - A C^T) x = b
-        M, Uw, Vw = sp.identity(Jl.shape[0], format="csc") * float(shift) - Jl, -A, C
+    else:           # (diag(shift) - J_l - A C^T) x = b
+        shift = np.asarray(shift, dtype=np.float64)
+        D = sp.identity(Jl.shape[0], format="csc") * float(shift) if shift.ndim == 0 \
+            else sp.diags(shift.reshape(-1), format="csc")
+        M, Uw, Vw = D - Jl, -A, C
 
     # Frozen unknowns: identity rows and columns (also in the low-rank inlet term), zero b.
     if frozen is not None:
@@ -294,7 +323,8 @@ def _dry_unknowns(m: SWEModel, theta: Theta, U: Array) -> Array:
     """Mask of the unknowns of dry cells, which the gradient holds fixed (see module doc).
 
     A cell is dry when its depth h = xi + h_still is at or below the scheme's depth floor
-    (0 for ``hr_hllc``, h_small for ``julia_xi_roe``), where R does not depend on it.
+    (0 for ``hr_hllc``, h_small for ``julia_xi_roe``), where R does not depend on it, plus
+    ``DRY_DEPTH_TOL`` for the round-off of h at the floor.
 
     Args:
         m: the model.
@@ -306,7 +336,7 @@ def _dry_unknowns(m: SWEModel, theta: Theta, U: Array) -> Array:
     """
     hfloor = m.h_small if m.scheme == "julia_xi_roe" else 0.0
     hs = m.hstill if "zb" not in theta else m.wstill - theta["zb"]
-    dry = (U[0] + hs <= hfloor).astype(U.dtype)
+    dry = (U[0] + hs <= hfloor + DRY_DEPTH_TOL).astype(U.dtype)
     return jnp.broadcast_to(dry, U.shape)
 
 
@@ -320,7 +350,7 @@ def _solve(
         m: the model.
         lin: linearization (comp, A, C) from ``solvers.jacobian.linearize``.
         b: right-hand side, shape [3, n].
-        shift: diagonal shift 1/dtau (1/s), scalar.
+        shift: diagonal shift 1/dtau (1/s), scalar or shape [3, n].
         transpose: solve J^T x = b instead of (shift I - J) x = b.
         frozen: optional mask of held-fixed unknowns, shape of ``b`` (see ``_host_solve``).
 
@@ -392,8 +422,15 @@ def newton_solve(
         dtau_ser = fac * s.dtau0 * residual_ratio ** s.power
         dtau = jnp.minimum(dtau_ser, s.dtau_max)
 
-        # 3. Solve (I/dtau - J) dU = R and update; keep h >= floor.
-        dU = _solve(m, lin, R, 1.0 / dtau, transpose=False)
+        # 3. Solve (I/dtau - J) dU = R and update; keep h >= floor. With thin_depth > 0,
+        #    the cells thinner than thin_depth take a step of at most thin_dtau.
+        if s.thin_depth > 0.0:
+            thin = U[0] + hs < s.thin_depth
+            dtau_cell = jnp.where(thin, jnp.minimum(dtau, s.thin_dtau), dtau)
+            shift = jnp.broadcast_to(1.0 / dtau_cell, U.shape)
+        else:
+            shift = 1.0 / dtau
+        dU = _solve(m, lin, R, shift, transpose=False)
         U_new = U + dU
         U_new = U_new.at[0].set(jnp.maximum(U_new[0], xi_min))   # keep h >= floor
         if U_new.shape[0] > 3:
