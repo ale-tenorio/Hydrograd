@@ -41,6 +41,14 @@ h_blend, 0, 1) (a linear weight leaves a kink at h = h_blend, which spoiled a
 finite-difference gradient check), so the flux is continuous in the state; faces with
 both depths >= h_blend are unchanged.
 
+``speeds="continuous"`` drops the dry-bed estimates altogether and uses the two-rarefaction
+(wet) estimates on every face. They are continuous functions of the states (min/max of
+terms in which c = sqrt(g h) -> 0 as h -> 0), so the flux has no jump and no parameter.
+They do not bound the dry-bed fan (with a dry left side S_L = u/4 + 3u_R/4 - 3c_R/2
+instead of u_R - 2 c_R), so a wetting front in a transient run moves at the wrong speed
+and positivity is not guaranteed: the option is meant for steady (Newton) solves, where
+only the root R = 0 matters.
+
 HLL is positivity preserving and satisfies the entropy condition (no expansion
 shocks), which the Roe solver without an entropy fix does not.
 All divisions are guarded so that forward- and reverse-mode derivatives are finite.
@@ -89,7 +97,8 @@ def _celerity(h: Array, g: float) -> Array:
 
 
 def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Array,
-              g: float, h_blend: float = 0.0) -> tuple[Array, Array, Array, Array]:
+              g: float, h_blend: float = 0.0,
+              speeds: str = "dry_bed") -> tuple[Array, Array, Array, Array]:
     """Numerical flux in the face frame.
 
     Args:
@@ -99,6 +108,8 @@ def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Arr
         g: gravitational acceleration (m/s^2).
         h_blend: depth (m) over which the wave speeds blend from the dry-bed to the wet
             estimates (see the module doc); 0 = exact switch at h = 0.
+        speeds: "dry_bed" (default: exact dry-bed speeds, or the blend) or "continuous"
+            (two-rarefaction speeds on every face; for steady solves, see the module doc).
 
     Returns:
         (F_h, F_n, F_t, s_max), each of shape [n_faces]: mass (m^2/s), normal- and
@@ -120,7 +131,9 @@ def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Arr
     # Wet/wet speeds, then the exact dry-bed speeds where one side is dry.
     SL_wet = jnp.minimum(unL - cL, u_star - c_star)
     SR_wet = jnp.maximum(unR + cR, u_star + c_star)
-    if h_blend > 0.0:
+    if speeds == "continuous":
+        SL, SR = SL_wet, SR_wet
+    elif h_blend > 0.0:
         # Continuous: blend towards the dry-right speeds, then towards the dry-left ones
         # (same precedence as the exact switch below).
         tL = jnp.clip(hL / h_blend, 0.0, 1.0)

@@ -18,6 +18,8 @@ What is checked:
 
 from __future__ import annotations
 
+import dataclasses
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -108,7 +110,8 @@ def test_dam_break_matches_exact_solution(tmp_path, h_r: float) -> None:
         assert np.abs(h - h_exact)[near].max() < 0.02
 
 
-def test_lake_at_rest_with_emerged_island_is_exact(tmp_path) -> None:
+@pytest.mark.parametrize("wave_speeds", ["dry_bed", "continuous"])
+def test_lake_at_rest_with_emerged_island_is_exact(tmp_path, wave_speeds: str) -> None:
     """Lake at rest (WSE 0.5 m) over a bump that emerges: the residual is zero to 1e-12."""
 
     def flat_wse(x, y):
@@ -136,7 +139,8 @@ def test_lake_at_rest_with_emerged_island_is_exact(tmp_path) -> None:
     assert (h <= 0.0).sum() > 0 and (h > 0.1).sum() > 0         # wet and dry cells
 
     # Residual at the initial state
-    residual = np.asarray(rhs(case.model, {}, case.U0))
+    model = dataclasses.replace(case.model, wave_speeds=wave_speeds)
+    residual = np.asarray(rhs(model, {}, case.U0))
     assert np.abs(residual).max() < 1e-12
 
 
@@ -246,3 +250,73 @@ def test_steady_gradient_with_dry_bank_matches_finite_differences(tmp_path) -> N
     dry = np.broadcast_to(h <= 0.0, U.shape).reshape(-1)
     assert np.all(sensitivities[dry] == 0.0)
     assert abs(np.asarray(weights).reshape(-1) @ sensitivities[:, 1] - fd) <= 1e-6 * abs(fd)
+
+
+@pytest.mark.parametrize("ic_wse", [1.5, 0.8])
+def test_active_set_steady_state_matches_plain_newton(tmp_path, ic_wse: float) -> None:
+    """Active-set Newton (wet cells only) reaches the plain-Newton steady state.
+
+    Channel with an emerged bank. With ic_wse = 1.5 m the start is already at the exit stage
+    (the bank cells above it start dry); with ic_wse = 0.8 m the water must rise, so dry
+    bank cells have to be wetted between passes. The result has the same wet set and the
+    same state as the plain solve, its dry cells sit at h = 0 with q = 0, and the reported
+    residual is below the tolerance.
+    """
+
+    def banked_bed(X, Y):
+        """Bed (m): slope 1e-3 plus a bank rising 3 m from y = 28 m to y = 40 m."""
+        return 1e-3 * (400 - X) + 3.0 * np.clip((Y - 28) / 12, 0, 1)
+
+    write_channel_case(
+        tmp_path, 40, 8, length=400.0, width=40.0, Q=20.0, wse_out=1.5, order=2,
+        zb_fn=banked_bed, ic_wse=lambda x, y: ic_wse + 0 * x,
+    )
+    case = setup_case(read_control(tmp_path / "run_control.json"))
+    model = case.model
+    U_ref, _, r_ref = newton_solve(model, {}, case.U0, NewtonSettings(dtau0=1.0, max_iter=600))
+    U, _, residual = newton_solve(model, {}, case.U0,
+                                  NewtonSettings(dtau0=1.0, max_iter=600, active_set=True))
+    assert float(r_ref) < 1e-10 and float(residual) < 1e-10
+    h_ref = np.asarray(U_ref[0] + model.hstill)
+    h = np.asarray(U[0] + model.hstill)
+    dry = h <= 1e-6
+    assert np.array_equal(dry, h_ref <= 1e-6) and dry.sum() > 0
+    assert np.all(h[dry] == 0.0) and np.all(np.asarray(U)[1:, dry] == 0.0)
+    wet = ~dry
+    assert np.abs(h - h_ref)[wet].max() < 1e-8
+    assert np.abs(np.asarray(U - U_ref)[1:, wet]).max() < 1e-8
+
+
+@pytest.mark.parametrize("wave_speeds", ["dry_bed", "continuous"])
+def test_active_set_gradient_matches_finite_differences(tmp_path, wave_speeds: str) -> None:
+    """IFT gradient through the active-set solve wrt Manning's n vs central FD (1e-6).
+
+    The solves run to 1e-12: at 1e-10 the active-set solve stops at max|R| ~ 2e-11 (the plain
+    one happens to overshoot to 1e-15), which shifts the finite difference by ~3e-6.
+    """
+
+    def banked_bed(X, Y):
+        """Bed (m): slope 1e-3 plus a bank rising 3 m from y = 28 m to y = 40 m."""
+        return 1e-3 * (400 - X) + 3.0 * np.clip((Y - 28) / 12, 0, 1)
+
+    write_channel_case(
+        tmp_path, 40, 8, length=400.0, width=40.0, Q=20.0, wse_out=1.5, order=2,
+        zb_fn=banked_bed, ic_wse=lambda x, y: 1.5 + 0 * x,
+    )
+    case = setup_case(read_control(tmp_path / "run_control.json"))
+    model = case.model
+    model = dataclasses.replace(model, wave_speeds=wave_speeds)
+    newton = NewtonSettings(dtau0=1.0, active_set=True, tol=1e-12)
+    weights = jnp.asarray(np.random.default_rng(0).normal(size=case.U0.shape))
+
+    def loss_fn(n_zone):
+        """Weighted sum of the steady state for zone Manning's n values n_zone."""
+        return jnp.sum(weights * steady_state(model, {"n_zone": n_zone}, case.U0, newton))
+
+    loss = jax.jit(loss_fn)
+    n_zone = jnp.asarray(model.n_zone)
+    perturbation = jnp.zeros_like(n_zone).at[1].set(1e-6)
+    fd = (float(loss(n_zone + perturbation)) - float(loss(n_zone - perturbation))) / 2e-6
+    gradient = np.asarray(jax.jit(jax.grad(loss))(n_zone))
+    assert np.all(np.isfinite(gradient))
+    assert abs(gradient[1] - fd) <= 1e-6 * abs(fd)

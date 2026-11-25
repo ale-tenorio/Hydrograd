@@ -32,6 +32,28 @@ cells with h < ``thin_depth`` and dtau elsewhere: the deep cells go to pure Newt
 the film cells relax with a bounded step. The root R = 0, and hence the IFT gradient, does
 not depend on the shift; only the path of the forward solve does.
 
+Active set: Newton on the wet cells only (``active_set=True``)
+-------------------------------------------------------------
+On a wetting-and-drying mesh most of the cost of the plain loop is spent on cells at or
+near the depth floor: the clamp h >= floor makes the iteration bounce, and their state is
+not unique, so the safeguard keeps dtau small for the whole reach. With ``active_set`` the
+dry cells are taken out of the solve instead:
+
+1. The dry set D = {cells with h <= floor + DRY_DEPTH_TOL} of the initial guess is held
+   fixed at h = floor, q = 0 (rows and columns of the identity in the Newton matrix, as in
+   the adjoint); the residual norm is taken over the wet cells W only.
+2. Pseudo-transient Newton on W. A wet cell that an accepted step takes to the floor joins
+   D at once (except cells wetted in this pass, which may start at the floor).
+3. When the pass converges, wet cells at the floor join D, and every dry cell gaining
+   water, R_xi > ``tol``, joins W (it can only gain water from a wet neighbour, since dry
+   cells carry none). If any cell was wetted, go to 2 with a fresh SER ramp.
+
+There is no depth or speed parameter: a cell is wet or it is not. A dry cell cannot lose
+water, so at the end every cell satisfies |R| <= tol (W) or R_xi <= tol (D), which is the
+returned residual norm. The momentum residual of a dry cell is not part of the problem.
+On the North Santiam wet/dry reach a warm start converged in 20 steps instead of 269. The
+pass count is capped by ``max_passes``, and all passes share ``max_iter``.
+
 The Newton loop runs in JAX (``lax.while_loop``); only the sparse LU solve is done on the
 host (SciPy, through ``jax.pure_callback``), so the whole solve can sit inside a jitted
 loss.
@@ -127,6 +149,9 @@ class NewtonSettings:
         thin_depth: depth (m) below which a cell's pseudo-time step is capped at
             ``thin_dtau`` (see "Thin cells" in the module doc); 0 = one global step.
         thin_dtau: cap (s) on the pseudo-time step of the cells thinner than ``thin_depth``.
+        active_set: Newton on the wet cells only, wetting dry cells that gain water
+            between passes (see "Active set" in the module doc).
+        max_passes: cap on the active-set passes (each pass is one Newton solve).
     """
 
     dtau0: float = 1.0
@@ -138,6 +163,8 @@ class NewtonSettings:
     shrink: float = 0.1
     thin_depth: float = 0.0
     thin_dtau: float = 10.0
+    active_set: bool = False
+    max_passes: int = 20
 
 
 # ----------------------------------------------------------------------
@@ -390,7 +417,8 @@ def newton_solve(
 
     Returns:
         (U*, iterations, final max|R|): the state, shape [3, n_cells]; the iteration
-        count (int scalar); and the residual norm (m/s or m^2/s^2, scalar).
+        count (int scalar, all passes); and the residual norm (m/s or m^2/s^2, scalar;
+        with ``active_set``, over the wet cells and the water gain of the dry ones).
     """
     def f(U: Array) -> Array:
         """Residual R(U) = dU/dt, shape [3, n_cells]."""
@@ -401,67 +429,132 @@ def newton_solve(
     hs = m.hstill if "zb" not in theta else m.wstill - theta["zb"]
     xi_min = hfloor - hs
 
-    def cond(c):
-        """Continue while not converged and below the iteration cap."""
-        _, it, rn, _, _, _ = c
-        return (rn > s.tol) & (it < s.max_iter)
+    def is_dry(U: Array) -> Array:
+        """Cells at the depth floor (within DRY_DEPTH_TOL), bool [n_cells]."""
+        return U[0] + hs <= hfloor + DRY_DEPTH_TOL
 
-    def body(c):
-        """One pseudo-transient Newton iteration.
+    def clear(U: Array, dry: Array) -> Array:
+        """Set the dry cells to h = floor and zero discharge (and k, eps)."""
+        return jnp.where(dry[None, :], jnp.zeros_like(U).at[0].set(xi_min), U)
 
-        Carry: (U, iteration, max|R(U)|, max|R(U0)|, safeguard factor f_k, rejected steps).
+    def norm(R: Array, dry: Array | None) -> Array:
+        """max|R| over the wet cells (all cells if ``dry`` is None)."""
+        return jnp.max(jnp.abs(R)) if dry is None else jnp.max(jnp.where(dry[None, :], 0.0, jnp.abs(R)))
+
+    def newton_pass(U0: Array, dry0: Array | None, protect: Array | None, it0: Array):
+        """Pseudo-transient Newton from U0 with the dry cells held fixed (None: no cell).
+
+        Wet cells (other than ``protect``) that an accepted step takes to the floor join
+        the dry set. Returns (U, dry set, iterations so far, max|R| over wet cells, rejected).
         """
-        U, it, rn, r0, fac, n_rej = c
+        def cond(c):
+            """Continue while not converged and below the iteration cap."""
+            _, _, it, rn, _, _, _ = c
+            return (rn > s.tol) & (it < s.max_iter)
 
-        # 1. Residual and Jacobian at the current state.
-        R = f(U)
-        lin = linearize(m, theta, U)
+        def body(c):
+            """One pseudo-transient Newton iteration.
 
-        # 2. SER pseudo-time step: grows as the residual falls.
-        residual_ratio = r0 / jnp.maximum(rn, 1e-300)
-        dtau_ser = fac * s.dtau0 * residual_ratio ** s.power
-        dtau = jnp.minimum(dtau_ser, s.dtau_max)
+            Carry: (U, dry set, iteration, max|R(U)|, max|R(U0)|, safeguard factor f_k,
+            rejected steps).
+            """
+            U, dry, it, rn, r0, fac, n_rej = c
 
-        # 3. Solve (I/dtau - J) dU = R and update; keep h >= floor. With thin_depth > 0,
-        #    the cells thinner than thin_depth take a step of at most thin_dtau.
-        if s.thin_depth > 0.0:
-            thin = U[0] + hs < s.thin_depth
-            dtau_cell = jnp.where(thin, jnp.minimum(dtau, s.thin_dtau), dtau)
-            shift = jnp.broadcast_to(1.0 / dtau_cell, U.shape)
-        else:
-            shift = 1.0 / dtau
-        dU = _solve(m, lin, R, shift, transpose=False)
-        U_new = U + dU
-        U_new = U_new.at[0].set(jnp.maximum(U_new[0], xi_min))   # keep h >= floor
-        if U_new.shape[0] > 3:
-            U_new = U_new.at[3:].set(jnp.maximum(U_new[3:], 0.0))  # keep h k, h eps >= 0
-        rn_new = jnp.max(jnp.abs(f(U_new)))
+            # 1. Residual and Jacobian at the current state.
+            R = f(U)
+            lin = linearize(m, theta, U)
 
-        # 4. Safeguard: reject steps that blow up the residual and shrink the pseudo-time
-        #    step; after accepted steps the factor recovers towards 1.
-        ok = jnp.isfinite(rn_new) & (rn_new < s.max_growth * rn)
-        U = jnp.where(ok, U_new, U)
-        rn = jnp.where(ok, rn_new, rn)
-        fac = jnp.where(ok, jnp.minimum(2.0 * fac, 1.0), fac * s.shrink)
+            # 2. SER pseudo-time step: grows as the residual falls.
+            residual_ratio = r0 / jnp.maximum(rn, 1e-300)
+            dtau_ser = fac * s.dtau0 * residual_ratio ** s.power
+            dtau = jnp.minimum(dtau_ser, s.dtau_max)
 
-        return U, it + 1, rn, r0, fac, n_rej + jnp.where(ok, 0, 1)
+            # 3. Solve (I/dtau - J) dU = R and update; keep h >= floor. With thin_depth > 0,
+            #    the cells thinner than thin_depth take a step of at most thin_dtau.
+            if s.thin_depth > 0.0:
+                thin = U[0] + hs < s.thin_depth
+                dtau_cell = jnp.where(thin, jnp.minimum(dtau, s.thin_dtau), dtau)
+                shift = jnp.broadcast_to(1.0 / dtau_cell, U.shape)
+            else:
+                shift = 1.0 / dtau
+            frozen = None if dry is None else jnp.broadcast_to(dry, U.shape).astype(U.dtype)
+            dU = _solve(m, lin, R, shift, transpose=False, frozen=frozen)
+            U_new = U + dU
+            U_new = U_new.at[0].set(jnp.maximum(U_new[0], xi_min))   # keep h >= floor
+            if U_new.shape[0] > 3:
+                U_new = U_new.at[3:].set(jnp.maximum(U_new[3:], 0.0))  # keep h k, h eps >= 0
+            dry_new = dry
+            if dry is not None:   # wet cells taken to the floor dry out
+                dry_new = dry | (is_dry(U_new) & ~protect)
+                U_new = clear(U_new, dry_new)
+            rn_new = norm(f(U_new), dry_new)
 
-    # Initial residual norm (also the SER reference |R_0|), then iterate.
-    r0 = jnp.max(jnp.abs(f(U0)))
-    init = (U0, jnp.asarray(0), r0, r0, jnp.asarray(1.0), jnp.asarray(0))
-    U, it, rn, _, _, n_rej = jax.lax.while_loop(cond, body, init)
-    jax.debug.callback(_log_newton, it, n_rej, r0, rn, s.tol, s.max_iter)
+            # 4. Safeguard: reject steps that blow up the residual and shrink the pseudo-time
+            #    step; after accepted steps the factor recovers towards 1.
+            ok = jnp.isfinite(rn_new) & (rn_new < s.max_growth * rn)
+            U = jnp.where(ok, U_new, U)
+            if dry is not None:
+                dry = jnp.where(ok, dry_new, dry)
+            rn = jnp.where(ok, rn_new, rn)
+            fac = jnp.where(ok, jnp.minimum(2.0 * fac, 1.0), fac * s.shrink)
 
+            return U, dry, it + 1, rn, r0, fac, n_rej + jnp.where(ok, 0, 1)
+
+        # Initial residual norm (also the SER reference |R_0|), then iterate.
+        r0 = norm(f(U0), dry0)
+        init = (U0, dry0, it0, r0, r0, jnp.asarray(1.0), jnp.asarray(0))
+        U, dry, it, rn, _, _, n_rej = jax.lax.while_loop(cond, body, init)
+        return U, dry, it, rn, r0, n_rej
+
+    if not s.active_set:
+        U, _, it, rn, r0, n_rej = newton_pass(U0, None, None, jnp.asarray(0))
+        jax.debug.callback(_log_newton, it, n_rej, r0, rn, s.tol, s.max_iter)
+        return U, it, rn
+
+    # Active set: passes of Newton on the wet cells; dry cells that gain water are wetted.
+    def outer_cond(c):
+        """Another pass while cells were wetted, the last pass converged, and below the caps."""
+        _, _, wetted, it, rn, _, _, passes = c
+        return (passes == 0) | (jnp.any(wetted) & (rn <= s.tol) & (passes < s.max_passes)
+                                & (it < s.max_iter))
+
+    def outer_body(c):
+        """One pass: Newton on W, then wet cells at the floor dry out and dry gainers wet.
+
+        Carry: (U, dry set, cells wetted for this pass, iterations, max|R| over W,
+        max|R| at the start, rejected steps, passes).
+        """
+        U, dry, wetted, it, _, r0, n_rej, passes = c
+        U, dry, it, rn, r0_pass, rej = newton_pass(U, dry, wetted, it)
+        dry = dry | is_dry(U)                  # e.g. wetted cells that stayed at the floor
+        U = clear(U, dry)
+        gain = dry & (f(U)[0] > s.tol)         # dry cells gaining water (from wet neighbours)
+        r0 = jnp.where(passes == 0, r0_pass, r0)
+        return U, dry & ~gain, gain, it, rn, r0, n_rej + rej, passes + 1
+
+    dry0 = is_dry(U0)
+    init = (clear(U0, dry0), dry0, jnp.zeros_like(dry0), jnp.asarray(0), jnp.asarray(jnp.inf),
+            jnp.asarray(0.0, U0.dtype), jnp.asarray(0), jnp.asarray(0))
+    U, dry, wetted, it, rn, r0, n_rej, passes = jax.lax.while_loop(outer_cond, outer_body, init)
+
+    # Residual of the problem: |R| on the wet cells, the water gain of the dry ones.
+    R = f(U)
+    rn = jnp.maximum(norm(R, dry), jnp.max(jnp.where(dry, jnp.maximum(R[0], 0.0), 0.0)))
+    jax.debug.callback(_log_newton, it, n_rej, r0, rn, s.tol, s.max_iter, passes,
+                       jnp.sum(~dry), jnp.sum(wetted))
     return U, it, rn
 
 
-def _log_newton(it, n_rej, r0, rn, tol: float, max_iter: int) -> None:
+def _log_newton(it, n_rej, r0, rn, tol: float, max_iter: int, passes=None, n_wet=None,
+                n_wetted=None) -> None:
     """Host-side log line of one Newton solve (logger ``hydrograd.solvers.steady``, INFO)."""
     it, n_rej, r0, rn = int(it), int(n_rej), float(r0), float(rn)
     status = "converged" if rn <= tol else ("NOT converged (cap)" if it >= max_iter
                                              else "NOT converged")
-    logger.info("newton: %d steps (%d rejected), max|R| %.2e -> %.2e, %s",
-                it, n_rej, r0, rn, status)
+    extra = "" if passes is None else (f", active set: {int(passes)} passes, {int(n_wet)} wet "
+                                       f"cells, {int(n_wetted)} still to wet")
+    logger.info("newton: %d steps (%d rejected), max|R| %.2e -> %.2e, %s%s",
+                it, n_rej, r0, rn, status, extra)
 
 
 @partial(jax.custom_vjp, nondiff_argnums=(0, 3))

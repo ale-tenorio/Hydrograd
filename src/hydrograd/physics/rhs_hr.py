@@ -160,7 +160,7 @@ def _cell_state(m: SWEModel, theta: Theta, U: Array) -> tuple[Array, Array, Arra
 def _face_flux(
     hL: Array, uL: Array, vL: Array,
     hR: Array, uR: Array, vR: Array,
-    nx: Array, ny: Array, g: float, h_blend: float = 0.0,
+    nx: Array, ny: Array, g: float, h_blend: float = 0.0, speeds: str = "dry_bed",
 ) -> tuple[Array, Array, Array, Array]:
     """HLLC flux across faces, returned in global x/y components.
 
@@ -174,6 +174,7 @@ def _face_flux(
         nx, ny: components of the unit face normal, pointing from left to right.
         g: gravitational acceleration (m/s^2).
         h_blend: dry/wet wave-speed blend depth (m) of ``hllc_flux``.
+        speeds: wave-speed estimates of ``hllc_flux`` ("dry_bed" or "continuous").
 
     Returns:
         (F_h, F_x, F_y, s_max), each of shape [n_faces]: mass flux (m^2/s), x- and
@@ -186,7 +187,7 @@ def _face_flux(
     utR = -uR * ny + vR * nx
 
     # Riemann solve in the face frame.
-    F_h, F_n, F_t, s_max = hllc_flux(hL, unL, utL, hR, unR, utR, g, h_blend)
+    F_h, F_n, F_t, s_max = hllc_flux(hL, unL, utL, hR, unR, utR, g, h_blend, speeds)
 
     # Rotate the momentum flux back to global x/y components.
     F_x = F_n * nx - F_t * ny
@@ -288,6 +289,7 @@ def rhs_hr(
 
     # Depth over which the HLLC wave speeds blend from dry-bed to wet (continuous flux).
     h_blend = m.dry_speed_blend
+    speeds = m.wave_speeds
 
     # Depth floored at h_small; used only inside the friction and closure formulas.
     h_floor = jnp.maximum(h, m.h_small)
@@ -324,7 +326,7 @@ def rhs_hr(
 
     # Riemann flux between the reconstructed states.
     F_h, F_x, F_y, _ = _face_flux(hL_star, uL, vL, hR_star, uR, vR, m.fi_nx, m.fi_ny, g,
-                                  h_blend)
+                                  h_blend, speeds)
 
     # Pressure corrections g/2 (h^2 - h*^2) on each side; they replace the bed-slope source.
     corr_L = 0.5 * g * (hL ** 2 - hL_star ** 2)
@@ -368,8 +370,8 @@ def rhs_hr(
     v_ghost = desingularized_velocity(h_ghost, qy_ghost, m.h_small)
 
     G_h, G_x, G_y, _ = _face_flux(
-        h[bcell], u[bcell], v[bcell], h_ghost, u_ghost, v_ghost, m.fb_nx, m.fb_ny, g, h_blend
-    )
+        h[bcell], u[bcell], v[bcell], h_ghost, u_ghost, v_ghost, m.fb_nx, m.fb_ny, g, h_blend,
+        speeds)
 
     # Inlet-Q faces: impose the face flux directly, so the admitted discharge is exactly
     # the prescribed share of Q(t). A Riemann flux against the ghost state would only

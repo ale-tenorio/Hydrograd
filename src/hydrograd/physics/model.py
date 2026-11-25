@@ -308,6 +308,10 @@ class SWEModel:
             dry-bed to the wet estimates (continuous flux as a face side dries); 0 (default)
             = the exact switch at h = 0, where the residual is discontinuous; h_small is a
             good value for steady (Newton) solves on wetting-and-drying meshes.
+        wave_speeds: HLLC wave-speed estimates: "dry_bed" (default; exact dry-bed speeds
+            at faces with a dry side) or "continuous" (two-rarefaction speeds on every face:
+            a continuous residual, no parameter; for steady Newton solves only, see
+            ``physics.hllc``).
         fi_ro: interior-face midpoint minus owner centroid (m), [n_fi, 2].
         fi_rr: interior-face midpoint minus neighbour centroid (m), [n_fi, 2].
         fb_ro: boundary-face midpoint minus its cell centroid (m), [n_fb, 2].
@@ -355,6 +359,7 @@ class SWEModel:
     limiter: str = "venkatakrishnan"   # order-2 limiter: "venkatakrishnan" or "barth_jespersen"
     dry_smoothing: float = 0.0         # m; > 0 smooths max(h, 0) at wet/dry fronts
     dry_speed_blend: float = 0.0       # m; HLLC dry/wet wave-speed blend depth; 0 = off
+    wave_speeds: str = "dry_bed"       # HLLC speeds: "dry_bed" or "continuous" (steady only)
     fi_ro: Array | None = None         # interior-face midpoint - owner centroid (m), [n_fi, 2]
     fi_rr: Array | None = None         # interior-face midpoint - neighbour centroid (m)
     fb_ro: Array | None = None         # boundary-face midpoint - cell centroid (m), [n_fb, 2]
