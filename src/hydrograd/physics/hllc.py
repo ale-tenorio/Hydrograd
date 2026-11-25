@@ -30,6 +30,17 @@ Einfeldt/Toro two-rarefaction estimates, exact for dry states:
 * dry right (h_R = 0): S_L = u_L - c_L,  S_R = u_L + 2 c_L;
 * dry left  (h_L = 0): S_L = u_R - 2 c_R, S_R = u_R + c_R.
 
+The wet estimates do not tend to the dry-bed ones as a side dries (h_L -> 0+ leaves
+u_L, and u* - c* = u_L/4 + 3 u_R/4 - 3 c_R/2, in S_L), so with an exact switch at h = 0
+the flux jumps when a reconstructed depth crosses zero: on the North Santiam wet/dry
+reach a free overfall settled with h*_L exactly 0 and a change of h*_L by 3e-12 m moved
+S_L from -2.45 to -2.03 m/s and the mass flux by 2 %, which stalls Newton. With
+``h_blend > 0`` the speeds blend from the dry-bed to the wet estimates over
+0 <= h <= h_blend on each side, with the C^1 weight w = 3 t^2 - 2 t^3, t = clip(h /
+h_blend, 0, 1) (a linear weight leaves a kink at h = h_blend, which spoiled a
+finite-difference gradient check), so the flux is continuous in the state; faces with
+both depths >= h_blend are unchanged.
+
 HLL is positivity preserving and satisfies the entropy condition (no expansion
 shocks), which the Roe solver without an entropy fix does not.
 All divisions are guarded so that forward- and reverse-mode derivatives are finite.
@@ -78,7 +89,7 @@ def _celerity(h: Array, g: float) -> Array:
 
 
 def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Array,
-              g: float) -> tuple[Array, Array, Array, Array]:
+              g: float, h_blend: float = 0.0) -> tuple[Array, Array, Array, Array]:
     """Numerical flux in the face frame.
 
     Args:
@@ -86,6 +97,8 @@ def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Arr
         unL, unR: normal velocities (m/s, positive from L to R), shape [n_faces].
         utL, utR: tangential velocities (m/s), shape [n_faces].
         g: gravitational acceleration (m/s^2).
+        h_blend: depth (m) over which the wave speeds blend from the dry-bed to the wet
+            estimates (see the module doc); 0 = exact switch at h = 0.
 
     Returns:
         (F_h, F_n, F_t, s_max), each of shape [n_faces]: mass (m^2/s), normal- and
@@ -107,8 +120,18 @@ def hllc_flux(hL: Array, unL: Array, utL: Array, hR: Array, unR: Array, utR: Arr
     # Wet/wet speeds, then the exact dry-bed speeds where one side is dry.
     SL_wet = jnp.minimum(unL - cL, u_star - c_star)
     SR_wet = jnp.maximum(unR + cR, u_star + c_star)
-    SL = jnp.where(dryL, unR - 2.0 * cR, jnp.where(dryR, unL - cL, SL_wet))
-    SR = jnp.where(dryR, unL + 2.0 * cL, jnp.where(dryL, unR + cR, SR_wet))
+    if h_blend > 0.0:
+        # Continuous: blend towards the dry-right speeds, then towards the dry-left ones
+        # (same precedence as the exact switch below).
+        tL = jnp.clip(hL / h_blend, 0.0, 1.0)
+        tR = jnp.clip(hR / h_blend, 0.0, 1.0)
+        wL = tL * tL * (3.0 - 2.0 * tL)
+        wR = tR * tR * (3.0 - 2.0 * tR)
+        SL = wL * (wR * SL_wet + (1.0 - wR) * (unL - cL)) + (1.0 - wL) * (unR - 2.0 * cR)
+        SR = wR * (wL * SR_wet + (1.0 - wL) * (unR + cR)) + (1.0 - wR) * (unL + 2.0 * cL)
+    else:
+        SL = jnp.where(dryL, unR - 2.0 * cR, jnp.where(dryR, unL - cL, SL_wet))
+        SR = jnp.where(dryR, unL + 2.0 * cL, jnp.where(dryL, unR + cR, SR_wet))
 
     # ------------------------------------------------------------------
     # 2. Physical fluxes of the left and right states

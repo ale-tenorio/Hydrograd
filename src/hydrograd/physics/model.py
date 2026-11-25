@@ -304,6 +304,10 @@ class SWEModel:
         limiter: order-2 limiter: "venkatakrishnan" (smooth) or "barth_jespersen".
         dry_smoothing: smoothing width (m); > 0 smooths max(h, 0) at wet/dry fronts
             (robustness of the implicit Newton solve).
+        dry_speed_blend: depth (m) over which the HLLC wave speeds blend from the
+            dry-bed to the wet estimates (continuous flux as a face side dries); 0 (default)
+            = the exact switch at h = 0, where the residual is discontinuous; h_small is a
+            good value for steady (Newton) solves on wetting-and-drying meshes.
         fi_ro: interior-face midpoint minus owner centroid (m), [n_fi, 2].
         fi_rr: interior-face midpoint minus neighbour centroid (m), [n_fi, 2].
         fb_ro: boundary-face midpoint minus its cell centroid (m), [n_fb, 2].
@@ -350,6 +354,7 @@ class SWEModel:
     order: int = 2                     # spatial order of "hr_hllc": 2 (MUSCL, default) or 1
     limiter: str = "venkatakrishnan"   # order-2 limiter: "venkatakrishnan" or "barth_jespersen"
     dry_smoothing: float = 0.0         # m; > 0 smooths max(h, 0) at wet/dry fronts
+    dry_speed_blend: float = 0.0       # m; HLLC dry/wet wave-speed blend depth; 0 = off
     fi_ro: Array | None = None         # interior-face midpoint - owner centroid (m), [n_fi, 2]
     fi_rr: Array | None = None         # interior-face midpoint - neighbour centroid (m)
     fb_ro: Array | None = None         # boundary-face midpoint - cell centroid (m), [n_fb, 2]
