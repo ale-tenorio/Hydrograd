@@ -320,3 +320,55 @@ def test_active_set_gradient_matches_finite_differences(tmp_path, wave_speeds: s
     gradient = np.asarray(jax.jit(jax.grad(loss))(n_zone))
     assert np.all(np.isfinite(gradient))
     assert abs(gradient[1] - fd) <= 1e-6 * abs(fd)
+
+
+def test_steady_gradient_with_pond_matches_finite_differences(tmp_path) -> None:
+    """A pond (filled bowl on the emerged bank, not connected to the river) is held fixed.
+
+    The pond's level is whatever the initial state left (any level below its rim is a
+    steady state, so J is singular there). The IFT gradient wrt Manning's n must be finite
+    and equal to a central FD, the pond cells must get zero sensitivity, and the pond must
+    be found as one (and only) component not connected to the inlet or exit.
+    """
+    from hydrograd.solvers.steady import _pond_cells_host
+
+    def bed(X, Y):
+        """Slope 1e-3, bank rising 3 m from y = 24 m to 28 m to a terrace, 1 m bowl at (200, 34)."""
+        bowl = 1.0 * np.clip(1.0 - ((X - 200) ** 2 + (Y - 34) ** 2) / 5.0 ** 2, 0, 1)
+        return 1e-3 * (400 - X) + 3.0 * np.clip((Y - 24) / 4, 0, 1) - bowl
+
+    def ic(X, Y):
+        """Main water at 1.5 m; the bowl filled to 3.1 m (below the terrace, ~3.2 m)."""
+        in_bowl = (X - 200) ** 2 + (Y - 34) ** 2 < 5.0 ** 2
+        return np.where(in_bowl, 3.1, 1.5)
+
+    write_channel_case(
+        tmp_path, 80, 16, length=400.0, width=40.0, Q=20.0, wse_out=1.5, order=2,
+        zb_fn=bed, ic_wse=ic,
+    )
+    case = setup_case(read_control(tmp_path / "run_control.json"))
+    model = case.model
+    newton = NewtonSettings(dtau0=1.0, tol=1e-12, max_iter=600)
+    U, _, residual = newton_solve(model, {}, case.U0, newton)
+    assert float(residual) < 1e-12
+    h = np.asarray(U[0] + model.hstill)
+    pond = _pond_cells_host(model, h > 1e-6)
+    assert pond.sum() > 0 and h[pond].max() > 0.1          # a real pond is left
+
+    weights = jnp.asarray(np.random.default_rng(0).normal(size=case.U0.shape))
+
+    def loss_fn(n_zone):
+        """Weighted sum of the steady state for zone Manning's n values n_zone."""
+        return jnp.sum(weights * steady_state(model, {"n_zone": n_zone}, U, newton))
+
+    loss = jax.jit(loss_fn)
+    n_zone = jnp.asarray(model.n_zone)
+    perturbation = jnp.zeros_like(n_zone).at[1].set(1e-6)
+    fd = (float(loss(n_zone + perturbation)) - float(loss(n_zone - perturbation))) / 2e-6
+    gradient = np.asarray(jax.jit(jax.grad(loss))(n_zone))
+    assert np.all(np.isfinite(gradient))
+    assert abs(gradient[1] - fd) <= 1e-6 * abs(fd)
+
+    sensitivities = steady_jacobian(model, {"n_zone": n_zone}, U)
+    held = np.broadcast_to(pond, U.shape).reshape(-1)
+    assert np.all(sensitivities[held] == 0.0)

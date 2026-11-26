@@ -93,6 +93,13 @@ implemented by replacing the rows and columns of the D unknowns by the identity 
 zeroing g_D. This is the exact derivative as long as a small change of theta wets or
 dries no cell; at a parameter value where a cell is just wetting it is one of the
 one-sided derivatives. ``steady_jacobian`` uses the same rule (dU_D/dtheta = 0).
+
+Ponds are held fixed too: water in a closed depression (a wet component of the cell graph
+that reaches no inlet or exit cell) is at rest at whatever level it was left, and any level
+below its rim is a root, so J is singular there as well (column norms of 1e-24 and less on
+the North Santiam wet/dry reach). A pond exchanges no water with the river, so its state
+does not depend on theta and dU_pond/dtheta = 0 exactly. Models without inlet and exit
+faces (closed basins) have no ponds by this rule.
 (``dry_smoothing > 0`` is no substitute: it leaves a film on dry cells that drains down
 any emerged slope, so the steady problem has no exact root there.)
 
@@ -115,7 +122,9 @@ import scipy.sparse as sp
 import scipy.sparse.linalg as spla
 from jax import Array
 
-from hydrograd.physics.model import SWEModel
+from scipy.sparse.csgraph import connected_components
+
+from hydrograd.physics.model import KIND_EXIT, KIND_INLET, SWEModel
 from hydrograd.physics.rhs import rhs
 from hydrograd.solvers.jacobian import jacobian_pattern, linearize
 
@@ -367,6 +376,51 @@ def _dry_unknowns(m: SWEModel, theta: Theta, U: Array) -> Array:
     return jnp.broadcast_to(dry, U.shape)
 
 
+def _pond_cells_host(m: SWEModel, wet: np.ndarray) -> np.ndarray:
+    """Wet cells not connected (through faces between wet cells) to an inlet or exit cell.
+
+    Args:
+        m: the model.
+        wet: bool [n_cells], the wet cells.
+
+    Returns:
+        bool [n_cells], True on pond cells; all False if the model has no inlet or exit.
+    """
+    wet = np.asarray(wet, dtype=bool)
+    kind = np.asarray(m.fb_kind)
+    open_cells = np.unique(np.asarray(m.fb_c)[(kind == KIND_INLET) | (kind == KIND_EXIT)])
+    if open_cells.size == 0:
+        return np.zeros_like(wet)
+    o, r = np.asarray(m.fi_o), np.asarray(m.fi_r)
+    both = wet[o] & wet[r]
+    graph = sp.coo_matrix((np.ones(both.sum()), (o[both], r[both])), shape=(m.n_cells,) * 2)
+    _, label = connected_components(graph, directed=False)
+    river = np.isin(label, np.unique(label[open_cells[wet[open_cells]]]))
+    return wet & ~river
+
+
+def _held_unknowns(m: SWEModel, theta: Theta, U: Array) -> Array:
+    """Mask of the unknowns held fixed by the gradient: dry cells and ponds (module doc).
+
+    Args:
+        m: the model.
+        theta: differentiable parameters.
+        U: state, shape [n_vars, n_cells].
+
+    Returns:
+        1.0 for every unknown (all rows) of a dry or pond cell, else 0.0; shape of ``U``.
+    """
+    dry = _dry_unknowns(m, theta, U)[0] > 0.0
+
+    def host(d):
+        """Pond mask from the dry mask (host, SciPy)."""
+        return _pond_cells_host(m, ~np.asarray(d))
+
+    pond = jax.pure_callback(host, jax.ShapeDtypeStruct(dry.shape, jnp.bool_), dry,
+                             vmap_method="sequential")
+    return jnp.broadcast_to((dry | pond).astype(U.dtype), U.shape)
+
+
 def _solve(
     m: SWEModel, lin: tuple[Array, Array, Array], b: Array, shift: Array, transpose: bool,
     frozen: Array | None = None,
@@ -595,9 +649,9 @@ def _bwd(m: SWEModel, s: NewtonSettings, res, g: Array):
     """
     theta, U, U0 = res
 
-    # Adjoint solve J^T lambda = g on the wet unknowns; lambda = 0 on dry cells.
+    # Adjoint solve J^T lambda = g on the wet unknowns; lambda = 0 on dry and pond cells.
     lam = _solve(m, linearize(m, theta, U), g, jnp.asarray(0.0), transpose=True,
-                 frozen=_dry_unknowns(m, theta, U))
+                 frozen=_held_unknowns(m, theta, U))
 
     # dL/dtheta = VJP of R(U*; theta) with -lambda.
     def residual_of_theta(th: Theta) -> Array:
@@ -640,6 +694,6 @@ def steady_jacobian(m: SWEModel, theta: Theta, U: Array) -> np.ndarray:
 
     R_theta = np.asarray(jax.jacfwd(flat_residual_of_param)(p))
 
-    # J x = -R_theta  <=>  (0 I - J) x = R_theta, with x = 0 on dry cells
-    frozen = np.asarray(_dry_unknowns(m, theta, U))
+    # J x = -R_theta  <=>  (0 I - J) x = R_theta, with x = 0 on dry and pond cells
+    frozen = np.asarray(_held_unknowns(m, theta, U))
     return _host_solve(m, comp, A, C, R_theta, 0.0, transpose=False, frozen=frozen)
