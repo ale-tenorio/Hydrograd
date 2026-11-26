@@ -32,6 +32,20 @@ cells with h < ``thin_depth`` and dtau elsewhere: the deep cells go to pure Newt
 the film cells relax with a bounded step. The root R = 0, and hence the IFT gradient, does
 not depend on the shift; only the path of the forward solve does.
 
+Dry cells carry no discharge
+----------------------------
+In a cell at the depth floor the residual does not depend on the discharge, so its q rows
+of the Newton matrix are only the shift 1/dtau, and each step adds dq ~ dtau R_q there; with
+dtau up to ``dtau_max`` (pure Newton) q drifts to arbitrary values (up to 229 m^2/s at
+the end of a North Santiam assimilation, where wet cells carry at most 1.5). It does no harm
+while the cell stays dry, but when a later solve wets it (a rising water level), the cell
+gets a film of depth h with that q, q/h ~ 1e4 m/s, and the residual jumps by orders of
+magnitude: the safeguard collapses dtau and the solve stalls. So the discharge (and k,
+eps) of every cell at the floor (within ``DRY_DEPTH_TOL``, the dry rule of the gradient) is
+set to zero in the initial guess and after every step. The depth is left as it is. This
+changes no steady state (a dry cell's q is not part of the problem, and the gradient holds
+it fixed); on the North Santiam reach a warm solve at Q +5 % went from 270 steps to 27.
+
 Active set: Newton on the wet cells only (``active_set=True``)
 -------------------------------------------------------------
 On a wetting-and-drying mesh most of the cost of the plain loop is spent on cells at or
@@ -487,6 +501,10 @@ def newton_solve(
         """Cells at the depth floor (within DRY_DEPTH_TOL), bool [n_cells]."""
         return U[0] + hs <= hfloor + DRY_DEPTH_TOL
 
+    def drain(U: Array) -> Array:
+        """Zero discharge (and k, eps) in the cells at the floor; h is left as it is."""
+        return U.at[1:].set(jnp.where(is_dry(U)[None, :], 0.0, U[1:]))
+
     def clear(U: Array, dry: Array) -> Array:
         """Set the dry cells to h = floor and zero discharge (and k, eps)."""
         return jnp.where(dry[None, :], jnp.zeros_like(U).at[0].set(xi_min), U)
@@ -537,6 +555,7 @@ def newton_solve(
             U_new = U_new.at[0].set(jnp.maximum(U_new[0], xi_min))   # keep h >= floor
             if U_new.shape[0] > 3:
                 U_new = U_new.at[3:].set(jnp.maximum(U_new[3:], 0.0))  # keep h k, h eps >= 0
+            U_new = drain(U_new)                                     # dry cells: q = 0
             dry_new = dry
             if dry is not None:   # wet cells taken to the floor dry out
                 dry_new = dry | (is_dry(U_new) & ~protect)
@@ -561,7 +580,7 @@ def newton_solve(
         return U, dry, it, rn, r0, n_rej
 
     if not s.active_set:
-        U, _, it, rn, r0, n_rej = newton_pass(U0, None, None, jnp.asarray(0))
+        U, _, it, rn, r0, n_rej = newton_pass(drain(U0), None, None, jnp.asarray(0))
         jax.debug.callback(_log_newton, it, n_rej, r0, rn, s.tol, s.max_iter)
         return U, it, rn
 

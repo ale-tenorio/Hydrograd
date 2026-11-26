@@ -252,6 +252,45 @@ def test_steady_gradient_with_dry_bank_matches_finite_differences(tmp_path) -> N
     assert abs(np.asarray(weights).reshape(-1) @ sensitivities[:, 1] - fd) <= 1e-6 * abs(fd)
 
 
+def test_dry_cells_carry_no_discharge_and_rewet_cleanly(tmp_path) -> None:
+    """Plain Newton leaves q = 0 in dry cells, even from a start with junk q there.
+
+    Channel with an emerged bank. The converged state has q = 0 in every dry cell. Then the
+    dry cells get q = 100 m^2/s (what the pseudo-time drift left in a real run) and the
+    exit stage is raised to 2.5 m, which wets part of the bank: the solve must converge to
+    the same state as from the clean start, with q = 0 in the cells still dry.
+    """
+
+    def banked_bed(X, Y):
+        """Bed (m): slope 1e-3 plus a bank rising 3 m from y = 28 m to y = 40 m."""
+        return 1e-3 * (400 - X) + 3.0 * np.clip((Y - 28) / 12, 0, 1)
+
+    write_channel_case(
+        tmp_path, 40, 8, length=400.0, width=40.0, Q=20.0, wse_out=1.5, order=2,
+        zb_fn=banked_bed, ic_wse=lambda x, y: 1.5 + 0 * x,
+    )
+    case = setup_case(read_control(tmp_path / "run_control.json"))
+    model = case.model
+    newton = NewtonSettings(dtau0=1.0, max_iter=600)
+    U, _, residual = newton_solve(model, {}, case.U0, newton)
+    hs = np.asarray(model.hstill)
+    dry = np.asarray(U[0]) + hs <= 1e-6
+    assert float(residual) < 1e-10 and dry.sum() > 0
+    assert np.all(np.asarray(U)[1:, dry] == 0.0)
+
+    theta = {"WSE": jnp.full(model.n_exits, 2.5)}
+    U_ref, _, r_ref = newton_solve(model, theta, U, newton)
+    U_junk = jnp.asarray(U).at[1:].set(jnp.where(jnp.asarray(dry)[None, :], 100.0, U[1:]))
+    U_new, _, r_new = newton_solve(model, theta, U_junk, newton)
+    assert float(r_ref) < 1e-10 and float(r_new) < 1e-10
+    h_ref = np.asarray(U_ref[0]) + hs
+    dry_new = np.asarray(U_new[0]) + hs <= 1e-6
+    assert (dry & ~dry_new).sum() > 0                       # some bank cells were wetted
+    assert np.array_equal(dry_new, h_ref <= 1e-6)
+    assert np.all(np.asarray(U_new)[1:, dry_new] == 0.0)
+    assert np.abs(np.asarray(U_new - U_ref)).max() < 1e-8
+
+
 @pytest.mark.parametrize("ic_wse", [1.5, 0.8])
 def test_active_set_steady_state_matches_plain_newton(tmp_path, ic_wse: float) -> None:
     """Active-set Newton (wet cells only) reaches the plain-Newton steady state.
