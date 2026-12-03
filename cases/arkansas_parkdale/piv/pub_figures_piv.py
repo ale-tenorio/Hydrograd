@@ -1064,6 +1064,19 @@ if __name__ == "__main__":
         if f.startswith("pk6"):          # pk6 (all clips) or pk6:MVI_0176
             for c in (f.split(":")[1:] or ALL_CLIPS):
                 pk6(c)
+        elif f == "ps_all":              # all sites, merged into ps_all.pdf (+ ps_all_captions.txt)
+            import subprocess
+            for site in SITE_PAGES:
+                ps(site)
+            parts = sorted(PUB.glob("ps_*_[0-9].pdf"), key=lambda p: (list(SITE_PAGES).index(
+                p.stem.rsplit("_", 1)[0][3:]), p.stem))
+            subprocess.run(["gs", "-q", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite",
+                            f"-sOutputFile={PUB / 'ps_all.pdf'}", *map(str, parts)], check=True)
+            caps = [PUB / f"{p.stem}_caption.txt" for p in parts]
+            (PUB / "ps_all_captions.txt").write_text("".join(f"## {c.stem[:-8]}\n{c.read_text()}\n" for c in caps))
+            for p in parts + caps:
+                p.unlink()
+            print(PUB / "ps_all.pdf")
         elif f.startswith("ps"):         # ps (all sites) or ps:XS5
             for site in (f.split(":")[1:] or list(SITE_PAGES)):
                 ps(site)
