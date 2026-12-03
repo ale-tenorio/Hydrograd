@@ -582,7 +582,7 @@ def clip_frame(clip):
                     frames.append(fr)
             cv2.imwrite(str(cache), np.median(np.stack(frames), 0).astype(np.uint8))
         rgb = cv2.cvtColor(cv2.imread(str(cache)), cv2.COLOR_BGR2RGB)
-        return rgb, lambda EN: dp.apply_h(M, EN), N_MEDIAN
+        return rgb, lambda EN: dp.apply_h(M, EN), N_MEDIAN, None
     ref, _ = dp.ref_image(clip)
     h, w = ref.shape
     L = dp.Lens(dp.lens_k(clip), w, h)
@@ -628,7 +628,13 @@ def clip_frame(clip):
         cv2.imwrite(str(cache), np.nan_to_num(np.nanmedian(st, 0)).astype(np.uint8))
     rgb = cv2.cvtColor(cv2.imread(str(cache)), cv2.COLOR_BGR2RGB)
     Hfi = np.linalg.inv(Hi)
-    return rgb, lambda EN: dp.apply_h(Hfi, L.distort(dp.apply_h(Hwr, EN))), len(use)
+    # outline of the shown frame on the water plane (UTM): frame border -> GCP image -> world
+    hh, ww = rgb.shape[:2]
+    t = np.linspace(0, 1, 60)[:-1]
+    border = np.r_[np.c_[t * ww, np.zeros_like(t)], np.c_[np.full_like(t, ww), t * hh],
+                   np.c_[(1 - t) * ww, np.full_like(t, hh)], np.c_[np.zeros_like(t), (1 - t) * hh]]
+    outline = dp.apply_h(np.linalg.inv(Hwr), L.undistort(dp.apply_h(Hi, border)))
+    return rgb, lambda EN: dp.apply_h(Hfi, L.distort(dp.apply_h(Hwr, EN))), len(use), outline
 
 
 def _ax_inches(ax):
@@ -823,6 +829,7 @@ def draw_clip(ax_m, ax_i, clip, norm, segs, small=False):
     # ---- background panels
     ax_m.imshow(ortho_local(crop, 0.05), extent=crop, interpolation="none")
     col = OKABE["sky"] if plat == "tripod" else OKABE["orange"]
+    rgb, w2i, n_med, frame_outline = clip_frame(clip)
     if plat == "tripod":
         fp, c, _ = tripod_footprint(view)
         ax_m.add_patch(Polygon(fp, closed=True, fill=False, ec=col, lw=1.2, zorder=5))
@@ -830,11 +837,10 @@ def draw_clip(ax_m, ax_i, clip, norm, segs, small=False):
         fpath = MPath(fp)
         visible = fpath.contains_points
     else:
-        fx, fy, fm = uas_footprint(clip, crop)
-        ax_m.contour(fx, fy, fm.astype(float), [0.5], colors=[col], linewidths=1.2, zorder=5)
+        # footprint of the frame shown in (b) (not the union of all hover frames)
+        ax_m.add_patch(Polygon(loc(frame_outline), closed=True, fill=False, ec=col, lw=1.2, zorder=5))
         visible = lambda xy: np.ones(len(xy), bool)                       # nadir: whole frame
     ax_m.set_xlim(crop[0], crop[1]); ax_m.set_ylim(crop[2], crop[3]); ax_m.set_aspect("equal")
-    rgb, w2i, n_med = clip_frame(clip)
     h, w = rgb.shape[:2]
     if ORTHO_FRAME:                       # the median frame projected on the water plane, in its view
         ax_m.imshow(projected_frame(rgb, w2i, crop, visible), extent=crop, origin="lower",
@@ -982,8 +988,10 @@ def caption_pk6(clip, info):
     name = clip
     rej = ", ".join(f"{k} {v}" for k, v in sorted(info["rejected"].items(), key=lambda kv: -kv[1]))
     return (f"Surface velocity from {name} ({info['plat']}, {where_name(info['site'])}, {info['when']}). "
-            f"(a) Orthorectified on the 2 cm orthoimage; blue outline: camera view "
-            f"(ground resolution <= {VIEW_RES_MAX:g} m per pixel). (b) Camera view, median of {info['n_median']} "
+            f"(a) Orthorectified on the 2 cm orthoimage; "
+            + (f"blue outline: camera view (ground resolution <= {VIEW_RES_MAX:g} m per pixel). "
+               if info["plat"] == "tripod" else "orange outline: area of the frame shown in (b). ")
+            + f"(b) Camera view, median of {info['n_median']} "
             f"frames. Colour: surface speed in 1 m cells (median of the PIV windows); arrows: flow direction, the "
             f"same arrows in (a) and (b), in (b) the drift over {ARROW_T:g} s. Dotted lines in (b): map x, y lines. "
             f"Shaded or hatched cells: water without a valid velocity. PIV windows kept: {info['kept']}. "
