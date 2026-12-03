@@ -559,8 +559,9 @@ REASON_PRIORITY = {"below 1 px": 0, "inconsistent across gaps": 1, "partly outsi
 def clip_frame(clip):
     """Median background image of a clip (moving objects and momentary glare removed; cached) and
     a function world (E, N) -> its image px. Tripod: N_MEDIAN frames spread over the clip (the
-    camera is fixed; registered to frame 0). UAS: N_MEDIAN frames over MEDIAN_SPAN_S of the first
-    hover segment, each warped onto its first registered frame with the scan homographies."""
+    camera is fixed; registered to frame 0). UAS: the registered frame that sees the most valid
+    PIV nodes (the drone drifts between and within hovers), and N_MEDIAN frames of its hover
+    segment within MEDIAN_SPAN_S around it, each warped onto it with the scan homographies."""
     import cv2
     import drone_piv as dp
     from footprints import VID
@@ -588,11 +589,24 @@ def clip_frame(clip):
     Hwr, _, _ = dp.water_homography(clip, L)
     sc = json.loads((PIV_OUT / clip / "scan.json").read_text())
     rows = np.load(PIV_OUT / clip / "scan.npz")["rows"]
-    s0 = sc["segments"][0]
-    good = np.flatnonzero((rows[:, 0] >= s0["k0"]) & (rows[:, 0] <= s0["k1"]) & (rows[:, 3] >= dp.MIN_INLIERS))
-    i = good[0]
+    fw = int(round(cap.get(cv2.CAP_PROP_FRAME_WIDTH) * dp.SCALE))
+    fh = int(round(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) * dp.SCALE))
+    d = nodes_all(clip)
+    d = d[d.reason.isna()]
+    gcp = L.distort(dp.apply_h(Hwr, np.c_[d.East, d.North]))           # valid nodes, GCP image px
+    best = (-1, None, None)
+    for seg in sc["segments"]:
+        g = np.flatnonzero((rows[:, 0] >= seg["k0"]) & (rows[:, 0] <= seg["k1"]) & (rows[:, 3] >= dp.MIN_INLIERS))
+        for j in g[::max(1, len(g) // 60)]:
+            q = dp.apply_h(np.linalg.inv(rows[j, 5:].reshape(3, 3)), gcp)
+            n_in = int(((q[:, 0] >= 0) & (q[:, 0] < fw) & (q[:, 1] >= 0) & (q[:, 1] < fh)).sum())
+            if n_in > best[0]:
+                best = (n_in, j, g)
+    _, i, good = best
     Hi = rows[i, 5:].reshape(3, 3)                        # frame i px -> GCP image px (distorted)
-    span = good[rows[good, 0] <= rows[i, 0] + MEDIAN_SPAN_S * sc["fps"]]
+    half = 0.5 * MEDIAN_SPAN_S * sc["fps"]
+    span = good[np.abs(rows[good, 0] - rows[i, 0]) <= half]
+    cache = PIV_OUT / clip / f"median_frame_{int(rows[i, 0])}.png"
     use = span[np.linspace(0, len(span) - 1, min(N_MEDIAN, len(span))).astype(int)]
     if not cache.exists():
         frames = []
@@ -663,7 +677,7 @@ def thin_arrows(xy, dxy, priority, length):
 
 
 FIELD_CELL = 1.0       # m: speed-field cells (median of the PIV nodes in each)
-FIELD_ALPHA = 0.85     # opacity of a fully certain cell
+FIELD_ALPHA = 0.85     # opacity of the speed cells in the camera panel (the map panel: opaque)
 
 
 def thin_both(xy_m, dir_m, xy_i, dir_i, priority, len_m, len_i):
@@ -855,13 +869,13 @@ def draw_clip(ax_m, ax_i, clip, norm, segs, small=False):
         # uniform opacity: the kept windows' SE/|u| is a few % (median 2-3 %), far below what an
         # opacity scale can show, so it is stated in the text instead (info["se"])
         fc = plt.cm.viridis(norm(cells.speed.values))
-        fc[:, 3] = FIELD_ALPHA
+        fc[:, 3] = 1.0                    # map: opaque (the background must not show through)
         sq = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], float) * FIELD_CELL
         corners = np.c_[cells.ix, cells.iy].astype(float)[:, None, :] * FIELD_CELL + sq[None]
         ax_m.add_collection(PolyCollection(corners, facecolors=fc, edgecolors="none", zorder=4.8))
         ci = w2i(corners.reshape(-1, 2) + E0N0).reshape(-1, 4, 2)
         oki = np.isfinite(ci).all((1, 2)) & inside(w2i(np.c_[cells.x, cells.y] + E0N0)) & vis(cells)
-        ax_i.add_collection(PolyCollection(ci[oki], facecolors=fc[oki], edgecolors="none", zorder=4.8))
+        ax_i.add_collection(PolyCollection(ci[oki], facecolors=np.c_[fc[oki, :3], np.full(int(oki.sum()), FIELD_ALPHA)], edgecolors="none", zorder=4.8))
         # ---- direction: the same arrows in both panels (cells seen by the camera, no overlap in
         #      either panel), white with a black outline
         p0 = w2i(np.c_[cells.x, cells.y] + E0N0)
