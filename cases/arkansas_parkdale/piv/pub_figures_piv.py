@@ -594,14 +594,18 @@ def clip_frame(clip):
     d = nodes_all(clip)
     d = d[d.reason.isna()]
     gcp = L.distort(dp.apply_h(Hwr, np.c_[d.East, d.North]))           # valid nodes, GCP image px
-    best = (-1, None, None)
+    # most valid nodes inside the frame; ties: the best-centred frame (largest distance from the
+    # nearest inside node to the frame edge, as a fraction of the frame)
+    best = ((-1, -1.0), None, None)
     for seg in sc["segments"]:
         g = np.flatnonzero((rows[:, 0] >= seg["k0"]) & (rows[:, 0] <= seg["k1"]) & (rows[:, 3] >= dp.MIN_INLIERS))
-        for j in g[::max(1, len(g) // 60)]:
+        for j in g[::max(1, len(g) // 300)]:
             q = dp.apply_h(np.linalg.inv(rows[j, 5:].reshape(3, 3)), gcp)
-            n_in = int(((q[:, 0] >= 0) & (q[:, 0] < fw) & (q[:, 1] >= 0) & (q[:, 1] < fh)).sum())
-            if n_in > best[0]:
-                best = (n_in, j, g)
+            edge = np.minimum.reduce([q[:, 0] / fw, 1 - q[:, 0] / fw, q[:, 1] / fh, 1 - q[:, 1] / fh])
+            inside = edge >= 0
+            score = (int(inside.sum()), float(edge[inside].min()) if inside.any() else -1.0)
+            if score > best[0]:
+                best = (score, j, g)
     _, i, good = best
     Hi = rows[i, 5:].reshape(3, 3)                        # frame i px -> GCP image px (distorted)
     half = 0.5 * MEDIAN_SPAN_S * sc["fps"]
