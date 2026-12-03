@@ -476,6 +476,12 @@ def _when(vid):
     """'20 Mar 11:22' from a release file name (YYYYMMDD_HHMMSS_...)."""
     name = vid.split("/")[-1]
     d, t = name[:8], name[9:15]
+    import drone_piv as dp
+    off = next((v for k, v in dp.CLOCK_OFFSET_H.items() if k in name), 0)
+    if off:                                   # clock corrected from the sun: +-30 min, round to 10 min
+        m = (int(t[:2]) + off) * 60 + int(t[2:4])
+        m = int(round(m / 10.0)) * 10
+        return f"{int(d[6:8])} Mar ~{m // 60:02d}:{m % 60:02d}"
     return f"{int(d[6:8])} Mar {t[:2]}:{t[2:4]}"
 
 
@@ -987,7 +993,9 @@ def legend_row(fig, x, y, fontsize, classes=None):
 def caption_pk6(clip, info):
     name = clip
     rej = ", ".join(f"{k} {v}" for k, v in sorted(info["rejected"].items(), key=lambda kv: -kv[1]))
-    return (f"Surface velocity from {name} ({info['plat']}, {where_name(info['site'])}, {info['when']}). "
+    clock = (" Time from the sun's position in the frames; the file-name time is 7 h ahead."
+             if "~" in info["when"] else "")
+    return (f"Surface velocity from {name} ({info['plat']}, {where_name(info['site'])}, {info['when']}).{clock} "
             f"(a) Orthorectified on the 2 cm orthoimage; "
             + (f"blue outline: camera view (ground resolution <= {VIEW_RES_MAX:g} m per pixel). "
                if info["plat"] == "tripod" else "orange outline: area of the frame shown in (b). ")

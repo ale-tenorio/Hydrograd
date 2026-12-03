@@ -62,6 +62,10 @@ CLIPS = {   # clip -> (site, video, GCP image)
     "GOPR0493": ("XS7", GD + "20180321_194200_GOPR0493_XS7.mp4", GD + "20180321_194200_GOPR0493_XS7.jpg"),
     "GOPR0494": ("XS7", GD + "20180321_201700_GOPR0494_XS7.mp4", GD + "20180321_201700_GOPR0494_XS7.jpg"),
 }
+# GoPro clock error (h) of the file-name times, from the sun's azimuth in each clip's own frames
+# (glint_time.py, shadow_time.py; +-30 min): 0489's name is local MDT, 0492-0494 are ~7 h ahead.
+CLOCK_OFFSET_H = {"GOPR0489": 0, "GOPR0492": -7, "GOPR0493": -7, "GOPR0494": -7}
+
 GCP_DZ = {"XS5": {"A": 0.17, "B": 0.44, "C": 0.25, "D": 0.10},     # m above the water (camera.py)
           "XS7": {"A": 0.05, "B": 0.10, "C": -0.03, "D": -0.08}}
 SCALE = 0.5                  # frames worked at half resolution
