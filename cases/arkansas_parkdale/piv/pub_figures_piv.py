@@ -804,7 +804,6 @@ def draw_clip(ax_m, ax_i, clip, norm, segs, small=False):
     good, bad = d[d.reason.isna()].reset_index(drop=True), d[d.reason.notna()].reset_index(drop=True)
     # ---- background panels
     ax_m.imshow(ortho_local(crop, 0.05), extent=crop, interpolation="none")
-    draw_mesh(ax_m, segs, lw=0.6 if small else 0.8)
     col = OKABE["sky"] if plat == "tripod" else OKABE["orange"]
     if plat == "tripod":
         fp, c, _ = tripod_footprint(view)
@@ -965,7 +964,7 @@ def caption_pk6(clip, info):
     name = clip
     rej = ", ".join(f"{k} {v}" for k, v in sorted(info["rejected"].items(), key=lambda kv: -kv[1]))
     return (f"Surface velocity from {name} ({info['plat']}, {where_name(info['site'])}, {info['when']}). "
-            f"(a) Orthorectified on the 2 cm orthoimage; blue line: model boundary, light blue: camera view "
+            f"(a) Orthorectified on the 2 cm orthoimage; blue outline: camera view "
             f"(ground resolution <= {VIEW_RES_MAX:g} m per pixel). (b) Camera view, median of {info['n_median']} "
             f"frames. Colour: surface speed in 1 m cells (median of the PIV windows); arrows: flow direction, the "
             f"same arrows in (a) and (b), in (b) the drift over {ARROW_T:g} s. Dotted lines in (b): map x, y lines. "

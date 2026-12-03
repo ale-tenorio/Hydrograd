@@ -63,10 +63,9 @@ GRID = {"XS5": (467360.0, 467420.0, 4259895.0, 4259950.0),
 
 # sites processed over the whole camera view (to camera.RES_MAX), not only the model's wetted
 # area: at XS7 the cameras see the north channel upstream of the model inflow, where neither the
-# orthoimage nor the lidar maps the water. The whole view there is water (north channel; the far
-# bank lies beyond RES_MAX), so every window in it is either a measurement or rejected with its
-# reason. A motion-energy water test was tried and dropped: the band-passed variance follows range
-# and texture, not land vs water (it called calm and distant water dry, incl. windows with vectors).
+# orthoimage nor the lidar maps the water. Water there: the model's wet mask where it is mapped,
+# else the region of valid velocities and the gaps it encloses (export: water). A motion-energy water test was tried and
+# dropped: the band-passed variance follows range and texture, not land vs water.
 FULL_VIEW = {"XS7", "XS7aux"}
 
 
@@ -111,6 +110,18 @@ def h3(a):
 def wet_raster():
     z = np.load(MODEL / "wet_mask_0p5m.npz")
     return z["wet"], float(z["xa"]), float(z["ya"]), float(z["r"])
+
+
+def mapped_lookup(E, N):
+    """True where the model's wetted area is mapped (orthoimage coverage of the wet mask): there
+    the wet mask says water or dry; elsewhere it says nothing."""
+    z = np.load(MODEL / "wet_mask_0p5m.npz")
+    cov, xa, ya, r = z["covered"], float(z["xa"]), float(z["ya"]), float(z["r"])
+    E, N = np.asarray(E, float), np.asarray(N, float)
+    ix = np.clip(((E - xa) / r).astype(int), 0, cov.shape[1] - 1)
+    iy = np.clip(((N - ya) / r).astype(int), 0, cov.shape[0] - 1)
+    inside = (E >= xa) & (N >= ya) & (E < xa + cov.shape[1] * r) & (N < ya + cov.shape[0] * r)
+    return cov[iy, ix] & inside
 
 
 def wet_in_image(Hwi, shape, buffer_m=0.0):
@@ -428,11 +439,24 @@ def export(clip, gap=None, out=None, cam=None, view=None):
     # windows the model (and the inversion) covers. log_energy: band-passed variance (diagnostic)
     from drone_piv import wet_lookup
     df["in_model"] = wet_lookup(E, N)
-    df["water"] = True if site in FULL_VIEW else df.in_model
+    # full-view sites: the model's wet mask where it is mapped (it knows the gravel bar is dry);
+    # where it is not mapped (upstream of the orthoimage), water only where the video shows moving
+    # water: windows with a valid velocity and the windows they enclose (holes of that set on the
+    # window grid), so the unmapped dry bar is not called water
+    df["water"] = df.in_model
+    if site in FULL_VIEW:
+        from scipy import ndimage
+        from piv_select import is_measurement
+        nr_, nc_ = int(z["nr"]), int(z["nc"])
+        meas = np.zeros(nr_ * nc_, bool)
+        meas[z["sel"]] = [is_measurement(r, "tripod", "grid") for r in df.to_dict("records")]
+        moving = ndimage.binary_fill_holes(meas.reshape(nr_, nc_)).ravel()[z["sel"]]
+        df["water"] = df.in_model | (~mapped_lookup(E, N) & moving)
     if "energy" in z.files:
         df["log_energy"] = np.log10(np.maximum(z["energy"], 1e-12))
     df.to_csv(out / f"piv_{clip}.csv", index=False, float_format="%.4f")
-    good = (df.s2n > 1.5) & df.gap_consistent
+    from piv_select import is_measurement              # the selection used everywhere (incl. >= 1 px)
+    good = pd.Series([is_measurement(r, "tripod", "grid") for r in df.to_dict("records")], index=df.index)
     summ = dict(clip=clip, site=site, view=view, background=BG, n_blocks=int(nblock), gap_frames=gap, dt_s=gap / fps, n_nodes=len(df),
                 n_good=int(good.sum()), median_speed_good_ms=float(df.speed_ms[good].median()),
                 median_speed_by_gap_ms={g: float(df[f"speed_gap{g}_ms"][good].median()) for g in gaps},
