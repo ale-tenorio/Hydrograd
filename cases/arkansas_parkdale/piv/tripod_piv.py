@@ -416,8 +416,17 @@ def export(clip, gap=None, out=None, cam=None, view=None):
     V = vel(gap, z[f"u_{gap}"], z[f"v_{gap}"])
     Vb = np.stack([vel(gap, z[f"ub_{gap}"][b], z[f"vb_{gap}"][b]) for b in range(nblock)])
     with np.errstate(all="ignore"):
-        nb = np.isfinite(Vb[..., 0]).sum(0)
-        se = np.nanstd(Vb, 0, ddof=1) / np.sqrt(nb)[:, None]
+        if f"wb_{gap}" in z.files:
+            # pooled clips: blocks weighted by their frame pairs, as in the pooled correlation
+            # (SE of a weighted mean: sum w^2 (x - xbar_w)^2 / (sum w)^2, times n / (n - 1))
+            w = np.where(np.isfinite(Vb[..., 0]), z[f"wb_{gap}"], 0.0)[..., None]
+            xb = np.nansum(w * Vb, 0) / w.sum(0)
+            nb = (w[..., 0] > 0).sum(0)
+            se = np.sqrt(np.nansum(w ** 2 * (Vb - xb) ** 2, 0) / w.sum(0) ** 2 * (nb / np.maximum(nb - 1, 1))[:, None])
+            se[nb < 2] = np.nan
+        else:
+            nb = np.isfinite(Vb[..., 0]).sum(0)
+            se = np.nanstd(Vb, 0, ddof=1) / np.sqrt(nb)[:, None]
     # geometry: range from the camera and along-range ground resolution (m per image px)
     rng = np.hypot(E - cam["camera_E"], N - cam["camera_N"])
     hc = cam["camera_height_above_water_m"]
@@ -503,14 +512,16 @@ def pool(name):
         npair = np.zeros(len(allw))
         ub = np.full((len(clips), len(allw)), np.nan)
         vb = np.full((len(clips), len(allw)), np.nan)
+        wb = np.zeros((len(clips), len(allw)))
         for ic, z in enumerate(Z):
             idx = np.array([pos[w] for w in z["sel"]])
             cnt = int(z[f"cnt_{g}"])
             tot[idx] += z[f"sum_{g}"]
             npair[idx] += cnt
+            wb[ic, idx] = cnt
             ub[ic, idx], vb[ic, idx], _ = peaks((z[f"sum_{g}"] / max(cnt, 1)).astype(np.float32))
         u, v, s2n = peaks((tot / np.maximum(npair, 1)[:, None, None]).astype(np.float32))
-        res[g] = dict(u=u, v=v, s2n=s2n, ub=ub, vb=vb, npairs=int(npair.max()))
+        res[g] = dict(u=u, v=v, s2n=s2n, ub=ub, vb=vb, wb=wb, npairs=int(npair.max()))
     esum, en = np.zeros(len(allw)), np.zeros(len(allw))
     for z in Z:
         if "energy" in z:
@@ -526,7 +537,7 @@ def pool(name):
     out.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out / "ensemble.npz", x=x.ravel()[allw], y=y.ravel()[allw], sel=allw,
                         nr=nr, nc=nc, fps=FPS, gaps=np.array(GAPS), energy=energy,
-                        **{f"{k}_{g}": res[g][k] for g in GAPS for k in ("u", "v", "s2n", "ub", "vb")},
+                        **{f"{k}_{g}": res[g][k] for g in GAPS for k in ("u", "v", "s2n", "ub", "vb", "wb")},
                         **{f"npairs_{g}": res[g]["npairs"] for g in GAPS})
     (out / "pool.json").write_text(json.dumps(dict(name=name, clips=clips, view=views.pop(), background=BG,
                                                    zero_lag_mask_px=ZMASK_PX if ZMASK else 0,
